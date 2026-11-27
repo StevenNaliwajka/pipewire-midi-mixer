@@ -6,16 +6,16 @@ permissions:
   contents: read
 jobs:
   test:
+    # The official Python images, not setup-python: the oldest supported version keeps
+    # being tested whatever the runner's Ubuntu ships builds for.
     runs-on: ubuntu-latest
+    container: python:${{ matrix.python }}-slim
     strategy:
       fail-fast: false
       matrix:
         python: ["3.9", "3.11", "3.13"]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
       - name: unit and workflow tests
         run: python -m unittest discover -s tests -v
   lint:
