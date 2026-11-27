@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""midi-mixer: per-app volume from a MIDI controller's faders, for PipeWire on Linux.
+
+Reads control-change (CC) messages from a MIDI board via `aseqdump` (ALSA sequencer,
+non-exclusive, so other programs can use the board too), sorts every playback stream into
+a category (voice chat, games, music, ...) by rules in the config, and sets each stream's
+volume to its category's fader. New streams start at the current fader level.
+
+How the level is applied: a PipeWire stream has two gains that multiply, the master
+`volume` prop and the per-channel `channelVolumes`. Apps and the pulse API (pactl,
+pavucontrol, Firefox, Discord) only ever touch channelVolumes, and Firefox sets its own
+stream to the page's volume (YouTube: ~70-100%) as each new song's stream starts. So the
+fader drives the master `volume` (pw-cli), and the channel volume is pinned to 100%: an app
+changing its own volume can then only dip, never blast. A WirePlumber hook
+(wireplumber/midi-mixer.lua) applies the master level to a new stream before it is
+linked, from $XDG_STATE_HOME/wireplumber/midi-mixer, which this daemon keeps current.
+
+Usage:
+  midi-mixer [--config FILE]           run the daemon
+  midi-mixer --list [--config FILE]    show current streams and the category each one lands in
+  midi-mixer --learn [--config FILE]   print incoming MIDI so you can see which CC each control sends
+  midi-mixer --version | --help
+Config: $XDG_CONFIG_HOME/midi-mixer/config.json (~/.config/midi-mixer/config.json),
+or $MIDI_MIXER_CONFIG, or --config FILE.
+"""
+import json, os, re, shutil, subprocess, sys, threading, time
+
+VERSION = "1.0.0"
+_HOME = os.path.expanduser("~")
+_CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(_HOME, ".config")
+_STATE_HOME = os.environ.get("XDG_STATE_HOME") or os.path.join(_HOME, ".local", "state")
+CONFIG = os.environ.get("MIDI_MIXER_CONFIG") or os.path.join(_CONFIG_HOME, "midi-mixer", "config.json")
+STATE = os.path.join(_STATE_HOME, "midi-mixer", "levels.json")
+KEYS = os.path.join(_STATE_HOME, "midi-mixer", "keys.json")      # WP restore key -> category
+WP_STATE = os.path.join(_STATE_HOME, "wireplumber", "midi-mixer")  # read by midi-mixer.lua
+FULL = 65536    # pulse volume for 100%
+
+# The programs it drives, and the package that usually has each.
+TOOLS = {"pactl": "pipewire-pulse (or pulseaudio-utils)", "pw-cli": "pipewire",
+         "aseqdump": "alsa-utils", "aconnect": "alsa-utils"}
+
+
+class ConfigError(Exception):
+    pass
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def load_config(path=None):
+    path = path or CONFIG
+    try:
+        with open(path) as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        raise ConfigError(f"no config at {path}: copy config.example.json there (install.sh "
+                          f"does), then run `midi-mixer --learn` to find your faders' CC numbers")
+    except ValueError as e:
+        raise ConfigError(f"{path} is not valid JSON: {e}")
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("categories"), list):
+        raise ConfigError(f"{path}: needs a \"categories\" list")
+    if not cfg.get("midi_device"):
+        raise ConfigError(f"{path}: needs \"midi_device\", a pattern matching your board's "
+                          f"name in `aconnect -i -l`")
+    cfg.setdefault("default_category", "else")
+    for i, cat in enumerate(cfg["categories"]):
+        if not isinstance(cat, dict) or not cat.get("name"):
+            raise ConfigError(f"{path}: category {i + 1} needs a \"name\"")
+        if "cc" in cat and not isinstance(cat["cc"], int):
+            raise ConfigError(f"{path}: category {cat['name']}: \"cc\" must be a number")
+        try:
+            cat["_rules"] = [(k, re.compile(v, re.I)) for r in cat.get("match", [])
+                             for k, v in r.items()]
+        except re.error as e:
+            raise ConfigError(f"{path}: category {cat['name']}: bad pattern: {e}")
+    return cfg
+
+
+def missing_tools(names):
+    return [f"{n} (from {TOOLS[n]})" for n in names if not shutil.which(n)]
+
+
+def gain(level):
+    """Fader 0..127 -> linear gain, on the same cubic curve pactl's percent uses."""
+    return (level / 127) ** 3
+
+def write_atomic(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp{os.getpid()}"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+# ---------------------------------------------------------------- audio side
+def pactl_json(*args):
+    out = subprocess.run(["pactl", "-f", "json", *args], capture_output=True, text=True)
+    try:
+        return json.loads(out.stdout or "[]")
+    except json.JSONDecodeError:
+        return []
+
+def proc_facts(pid):
+    """Host-side process facts for non-sandboxed clients (cgroup, env markers, ancestry)."""
+    facts = {}
+    try:
+        with open(f"/proc/{pid}/cgroup") as f:
+            facts["process.cgroup"] = f.read()
+    except OSError:
+        return facts
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            env = dict(e.split(b"=", 1) for e in f.read().split(b"\0") if b"=" in e)
+        for k in (b"SteamAppId", b"STEAM_COMPAT_APP_ID", b"SteamGameId", b"WINEPREFIX", b"container"):
+            if k in env:
+                facts["env." + k.decode()] = env[k].decode(errors="replace")
+    except OSError:
+        pass
+    chain, p = [], pid
+    for _ in range(12):  # walk parents to catch games launched by steam/lutris/wine
+        try:
+            with open(f"/proc/{p}/stat") as f:
+                s = f.read()
+            chain.append(s[s.index("(") + 1:s.rindex(")")])
+            p = int(s[s.rindex(")") + 2:].split()[1])
+            if p <= 1:
+                break
+        except (OSError, ValueError):
+            break
+    facts["process.ancestry"] = " ".join(chain)
+    return facts
+
+def wp_key(props):
+    """The key WirePlumber's stream restore (and midi-mixer.lua) files this stream under;
+    same rule as formKey() in wireplumber's scripts/node/state-stream.lua."""
+    mc = props.get("media.class") or ""
+    for k in ("media.role", "application.id", "application.name", "media.name", "node.name"):
+        v = props.get(k)
+        if v is not None:
+            return f"{re.sub('^Stream/', '', mc)}:{k}:{v}"
+    return None
+
+def stream_props(si, clients):
+    props = dict(si.get("properties", {}))
+    props["_wp_key"] = wp_key(props)          # from the node's own props, before client props
+    cprops = clients.get(str(si.get("client")), {})
+    for k, v in cprops.items():
+        props.setdefault(k, v)
+    if props.get("pipewire.client.access") != "flatpak" and "pipewire.access.portal.app_id" not in props:
+        pid = props.get("application.process.id")
+        if pid and pid.isdigit():
+            props.update(proc_facts(int(pid)))
+    return props
+
+def classify(props, cfg):
+    for cat in cfg["categories"]:
+        for key, rx in cat["_rules"]:
+            val = props.get(key)
+            if val is not None and rx.search(val):
+                return cat["name"]
+    return cfg["default_category"]
+
+def snapshot(cfg, info=None):
+    clients = {str(c["index"]): c.get("properties", {}) for c in pactl_json("list", "clients")}
+    if info is not None:   # WirePlumber's pid, to notice it restarting
+        info["wp_pid"] = next((p.get("application.process.id") for p in clients.values()
+                               if p.get("application.process.binary") == "wireplumber"), None)
+    res = []
+    for si in pactl_json("list", "sink-inputs"):
+        props = stream_props(si, clients)
+        vols = [ch.get("value", 0) for ch in si.get("volume", {}).values()]
+        props["_volume"] = max(vols) if vols else None   # raw 0..65536 (channelVolumes)
+        res.append((si["index"], classify(props, cfg), props))
+    return res
+
+def set_channel_volume(idx, raw):
+    subprocess.run(["pactl", "set-sink-input-volume", str(idx), str(raw)],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def set_master_volume(node_id, level):
+    """Set the node's master `volume` prop (multiplies with channelVolumes). False if it failed."""
+    r = subprocess.run(["pw-cli", "set-param", str(node_id), "Props", f"{{ volume: {gain(level):.6f} }}"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return r.returncode == 0
+
+# ---------------------------------------------------------------- mixer core
+class Mixer:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.lock = threading.Lock()            # guards levels/dirty/streams/keys
+        self.apply_lock = threading.Lock()      # serialises volume writes (latest level wins)
+        self.levels = self._load_json(STATE)    # category -> 0..127 (only once a fader has spoken)
+        self.levels = {k: int(v) for k, v in self.levels.items()}
+        self.keys = self._load_json(KEYS)       # WP restore key -> category, learned from streams
+        self.dirty = set(self.levels)           # categories needing re-apply
+        self.streams = {}                       # sink-input idx -> (category, node id, wp key)
+        self.applied = {}                       # sink-input idx -> level last set as master volume
+        self.wp_pid = None                      # WirePlumber's pid as of the last scan
+        self.wake = threading.Event()
+        self.need_refresh = threading.Event()
+        self.refresh_streams()
+        self._write_wp_state()
+
+    @staticmethod
+    def _load_json(path):
+        try:
+            with open(path) as f:
+                return dict(json.load(f))
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def _save_levels(self):
+        write_atomic(STATE, json.dumps(self.levels))
+
+    def _write_wp_state(self):
+        """Per-app start levels for midi-mixer.lua, in WirePlumber's state-file format
+        (GKeyFile, group = state name, keys escaped like wireplumber's lib/wp/state.c)."""
+        with self.lock:
+            rows = {k: gain(self.levels[c]) for k, c in self.keys.items() if c in self.levels}
+            # "*": start level for apps not seen yet = the quietest fader, so a stream never
+            # starts louder than its own fader (the daemon raises it ~20 ms in). Only once
+            # every fader has a level: a category without one is never touched, so its
+            # streams would otherwise stay at this level.
+            cats = [c["name"] for c in self.cfg["categories"]] + [self.cfg["default_category"]]
+            if all(c in self.levels for c in cats):
+                rows["*"] = min(gain(self.levels[c]) for c in cats)
+        lines = ["[midi-mixer]"]
+        for k, v in sorted(rows.items()):
+            if not k or "\n" in k or "\r" in k:
+                continue
+            esc = (k.replace("\\", "\\\\").replace(" ", "\\s").replace("=", "\\e")
+                    .replace("[", "\\o").replace("]", "\\c"))
+            lines.append(f"{esc}={v:.6f}")
+        try:
+            write_atomic(WP_STATE, "\n".join(lines) + "\n")
+        except OSError as e:
+            log(f"can't write {WP_STATE}: {e}")
+
+    def _apply(self, idx, node, level, have):
+        """Bring one stream to `level`: master volume first, then pin channel volume to
+        100%. In that order every intermediate state is at or below the target loudness."""
+        if self.applied.get(idx) != level:
+            if node is not None and set_master_volume(node, level):
+                self.applied[idx] = level
+            else:   # no node id / pw-cli failed: old way, fader level as the channel volume
+                set_channel_volume(idx, round(level / 127 * FULL))
+                self.applied.pop(idx, None)
+                return
+        if have is not None and abs(have - FULL) > FULL // 100:
+            set_channel_volume(idx, FULL)
+
+    def refresh_streams(self):
+        """Track streams; enforce the fader level on new streams and on streams whose
+        volume was changed by something else (e.g. Firefox/Discord setting their own)."""
+        info = {}
+        snap = snapshot(self.cfg, info)
+        wp = info.get("wp_pid")
+        if wp and self.wp_pid and wp != self.wp_pid:
+            # WirePlumber restarted: it re-ran its restore + midi-mixer.lua on the running
+            # streams, which may have changed master volumes behind self.applied's back.
+            # Re-apply everything once it has settled.
+            log("WirePlumber restarted; re-applying levels")
+            threading.Timer(1.5, self._reapply_all).start()
+        self.wp_pid = wp or self.wp_pid
+        keys_changed = False
+        with self.lock:
+            old = self.streams
+            self.streams = {}
+            for idx, cat, props in snap:
+                node = props.get("object.id")
+                self.streams[idx] = (cat, int(node) if node and node.isdigit() else None, props["_wp_key"])
+                k = props["_wp_key"]
+                # media.name keys are often per-song titles: don't let keys.json grow forever
+                if k and k.split(":", 2)[1:2] != ["media.name"] and self.keys.get(k) != cat:
+                    self.keys[k] = cat
+                    keys_changed = True
+            streams = dict(self.streams)
+        for idx, cat, props in snap:
+            if old.get(idx, (None,))[0] != cat:
+                log(f"stream {idx} -> {cat} ({props.get('application.name', '?')})")
+        with self.apply_lock:
+            for idx in list(self.applied):
+                if idx not in streams:
+                    del self.applied[idx]
+            with self.lock:
+                levels = dict(self.levels)
+            for idx, cat, props in snap:
+                if cat in levels:
+                    self._apply(idx, streams[idx][1], levels[cat], props["_volume"])
+        if keys_changed:
+            with self.lock:
+                write_atomic(KEYS, json.dumps(self.keys, indent=0, sort_keys=True))
+            self._write_wp_state()
+
+    def _reapply_all(self):
+        with self.apply_lock:
+            self.applied.clear()
+        self.need_refresh.set()
+
+    def on_fader(self, cat, value):
+        with self.lock:
+            if self.levels.get(cat) == value:
+                return
+            self.levels[cat] = value
+            self.dirty.add(cat)
+        self.wake.set()
+
+    def applier(self):
+        """Coalesce rapid fader movement; apply at most ~40 times/sec."""
+        unsaved = False
+        while True:
+            if not self.wake.wait(timeout=1.0):
+                if unsaved:  # fader has been idle for a second: persist levels
+                    with self.lock:
+                        self._save_levels()
+                    unsaved = False
+                continue
+            self.wake.clear()
+            with self.apply_lock:
+                with self.lock:
+                    dirty, self.dirty = self.dirty, set()
+                    todo = [(i, node, self.levels[c]) for i, (c, node, _) in self.streams.items() if c in dirty]
+                for idx, node, lvl in todo:
+                    self._apply(idx, node, lvl, None)
+            if dirty:
+                self._write_wp_state()   # so the next new stream of these apps starts right
+            unsaved = True
+            time.sleep(0.025)
+
+    def refresher(self):
+        """Re-scan after sink-input events; a burst of events costs one or two scans."""
+        while True:
+            self.need_refresh.wait()
+            self.need_refresh.clear()
+            try:
+                self.refresh_streams()
+            except Exception as e:  # never let one odd stream kill enforcement
+                log(f"refresh failed: {e!r}")
+                time.sleep(0.5)
+
+    def pulse_watcher(self):
+        while True:
+            p = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE, text=True)
+            for line in p.stdout:
+                if "sink-input" in line and ("'new'" in line or "'change'" in line or "'remove'" in line):
+                    self.need_refresh.set()
+            p.wait()
+            log("pactl subscribe exited; retrying")
+            time.sleep(2)
+            self.need_refresh.set()
+
+# ---------------------------------------------------------------- midi side
+CC_RE = re.compile(r"Control change\s+(\d+), controller (\d+), value (\d+)")
+
+def find_port(name_rx):
+    out = subprocess.run(["aconnect", "-i", "-l"], capture_output=True, text=True).stdout
+    for m in re.finditer(r"client (\d+): '([^']*)'", out):
+        if re.search(name_rx, m.group(2), re.I):
+            return f"{m.group(1)}:0"
+    return None
+
+def midi_events(cfg):
+    """Yield (channel, cc, value) forever, reconnecting when the board is unplugged/replugged."""
+    while True:
+        port = find_port(cfg["midi_device"])
+        if not port:
+            time.sleep(2)
+            continue
+        log(f"listening on MIDI port {port}")
+        p = subprocess.Popen(["aseqdump", "-p", port], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True)
+        for line in p.stdout:
+            m = CC_RE.search(line)
+            if m:
+                yield int(m.group(1)), int(m.group(2)), int(m.group(3))
+        p.wait()
+        log("MIDI port went away; waiting for device")
+        time.sleep(2)
+
+def parse_args(argv):
+    opts = {"mode": "run", "config": None}
+    it = iter(argv)
+    for a in it:
+        if a in ("-h", "--help"):
+            opts["mode"] = "help"
+        elif a == "--version":
+            opts["mode"] = "version"
+        elif a in ("--list", "--learn"):
+            opts["mode"] = a[2:]
+        elif a == "--config":
+            opts["config"] = next(it, None)
+            if not opts["config"]:
+                raise ConfigError("--config needs a file")
+        elif a.startswith("--config="):
+            opts["config"] = a.split("=", 1)[1]
+        else:
+            raise ConfigError(f"unknown option {a} (see --help)")
+    return opts
+
+
+def cc_routes(cfg):
+    """(channel, cc) -> category; channel None = any channel."""
+    routes = {}
+    for cat in cfg["categories"] + [{"name": cfg["default_category"], **cfg.get("default_fader", {})}]:
+        if "cc" in cat:
+            routes[(cat.get("channel"), cat["cc"])] = cat["name"]
+    return routes
+
+
+def main(argv=None):
+    try:
+        opts = parse_args(sys.argv[1:] if argv is None else argv)
+        if opts["mode"] == "help":
+            print(__doc__.strip())
+            return 0
+        if opts["mode"] == "version":
+            print(f"midi-mixer {VERSION}")
+            return 0
+        cfg = load_config(opts["config"])
+    except ConfigError as e:
+        print(f"midi-mixer: {e}", file=sys.stderr)
+        return 2
+    need = {"list": ["pactl"], "learn": ["aseqdump", "aconnect"]}.get(opts["mode"], list(TOOLS))
+    gone = missing_tools(need)
+    if gone:
+        print("midi-mixer: missing " + ", ".join(gone), file=sys.stderr)
+        return 3
+    if opts["mode"] == "list":
+        for idx, cat, props in snapshot(cfg):
+            print(f"{idx:>5}  {cat:<10} {props.get('application.process.binary','?')} | "
+                  f"{props.get('application.name','?')} | {props.get('media.name','')}")
+        return 0
+    if opts["mode"] == "learn":
+        print("Move a control; Ctrl-C to stop.", flush=True)
+        for ch, cc, val in midi_events(cfg):
+            print(f"channel {ch}  cc {cc}  value {val}", flush=True)
+        return 0
+
+    routes = cc_routes(cfg)
+    if not routes:
+        print("midi-mixer: no category has a \"cc\": nothing would move (see --learn)",
+              file=sys.stderr)
+        return 2
+    mixer = Mixer(cfg)
+    threading.Thread(target=mixer.applier, daemon=True).start()
+    threading.Thread(target=mixer.refresher, daemon=True).start()
+    threading.Thread(target=mixer.pulse_watcher, daemon=True).start()
+    if mixer.levels:
+        mixer.wake.set()
+    for ch, cc, val in midi_events(cfg):
+        cat = routes.get((ch, cc)) or routes.get((None, cc))
+        if cat:
+            mixer.on_fader(cat, val)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

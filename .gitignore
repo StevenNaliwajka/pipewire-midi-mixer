@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+# Claude Code's own files never belong in this repo
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+.mcp.json
+*.jsonl

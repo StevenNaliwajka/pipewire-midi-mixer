@@ -1,0 +1,12 @@
+[Unit]
+Description=midi-mixer: per-app volume from a MIDI controller's faders
+After=pipewire-pulse.service wireplumber.service
+Wants=pipewire-pulse.service
+
+[Service]
+ExecStart=%h/.local/bin/midi-mixer
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

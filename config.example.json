@@ -1,0 +1,108 @@
+{
+  "midi_device": "LCXL3|Launch Control|nanoKONTROL|X-TOUCH|MIDI Mix",
+  "default_category": "else",
+  "default_fader": {
+    "cc": 10
+  },
+  "categories": [
+    {
+      "name": "voip",
+      "cc": 5,
+      "match": [
+        {
+          "pipewire.access.portal.app_id": "discord|teams|zoom|slack|skype|mumble|element|signal"
+        },
+        {
+          "application.process.binary": "discord|teams|zoom|slack|skype|mumble|element|signal|webcord|vesktop"
+        },
+        {
+          "application.name": "WEBRTC VoiceEngine|discord|teams|zoom|slack|mumble"
+        },
+        {
+          "media.role": "^phone$|communication"
+        }
+      ]
+    },
+    {
+      "name": "notifs",
+      "cc": 8,
+      "match": [
+        {
+          "media.role": "^event$|notification|^a11y$"
+        },
+        {
+          "application.process.binary": "^(plasmashell|kded[56]?|kwin_wayland|kwin_x11|knotify|canberra-gtk-play|pw-play|paplay|ksmserver|kded6|xdg-desktop-portal.*)$"
+        },
+        {
+          "application.name": "libcanberra|notification|plasmashell|KDE System|System Sounds"
+        }
+      ]
+    },
+    {
+      "name": "vms",
+      "cc": 9,
+      "match": [
+        {
+          "sandbox.name": "."
+        },
+        {
+          "application.process.binary": "qemu|virt-manager|virt-viewer|remote-viewer|spice|virtualbox|vbox|vmware|gnome-boxes|waydroid|podman|docker|distrobox|conmon|winboat|looking-glass"
+        },
+        {
+          "application.name": "qemu|spice|virtualbox|vmware|boxes|waydroid|looking.?glass"
+        },
+        {
+          "process.cgroup": "libpod|docker|machine-qemu|machine\\.slice|lxc|toolbox|distrobox"
+        },
+        {
+          "env.container": "."
+        }
+      ]
+    },
+    {
+      "name": "games",
+      "cc": 6,
+      "match": [
+        {
+          "pipewire.access.portal.app_id": "com\\.valvesoftware\\.Steam|lutris|heroic|bottles|prismlauncher|retroarch|minecraft"
+        },
+        {
+          "env.SteamAppId": "."
+        },
+        {
+          "env.STEAM_COMPAT_APP_ID": "."
+        },
+        {
+          "env.SteamGameId": "."
+        },
+        {
+          "application.process.binary": "steam|wine|proton|\\.exe$|gamescope|lutris|heroic|bottles|retroarch|java|minecraft|godot|unity|unreal"
+        },
+        {
+          "process.ancestry": "\\b(steam|reaper|lutris|heroic|wine|wineserver|gamescope|pressure-vessel)"
+        },
+        {
+          "media.role": "^game$"
+        }
+      ]
+    },
+    {
+      "name": "music",
+      "cc": 7,
+      "match": [
+        {
+          "application.process.binary": "firefox|chrom|brave|vivaldi|opera|librewolf|zen|epiphany|falkon|spotify|vlc|mpv|rhythmbox|elisa|clementine|strawberry|amarok|audacious|cider|tidal|youtube|deezer|haruna|celluloid|totem|plex|jellyfin"
+        },
+        {
+          "pipewire.access.portal.app_id": "firefox|chrom|brave|vivaldi|spotify|vlc|mpv|elisa|strawberry|cider|tidal|plex|jellyfin|zen|librewolf"
+        },
+        {
+          "application.name": "firefox|chrom|brave|spotify|vlc|mpv|music|player"
+        },
+        {
+          "media.role": "^music$|^video$|^movie$"
+        }
+      ]
+    }
+  ]
+}
