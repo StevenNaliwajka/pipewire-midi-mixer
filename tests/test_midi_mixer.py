@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROGRAM = os.path.join(ROOT, "midi-mixer")
@@ -37,6 +38,15 @@ def load_module(env):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+# Processes the tests start stand in for desktop apps. Run in a container (CI does), they
+# would inherit its `container=` marker, which the example config sends to the vms fader.
+APP_MARKERS = ("container", "SteamAppId", "STEAM_COMPAT_APP_ID", "SteamGameId", "WINEPREFIX")
+
+
+def app_env():
+    return {k: v for k, v in os.environ.items() if k not in APP_MARKERS}
 
 
 class Home(unittest.TestCase):
@@ -199,6 +209,102 @@ class Apply(Home):
         m._write_wp_state()
         with open(self.mod.WP_STATE) as f:
             self.assertIn("*=0.000000", f.read(), "new apps start at the quietest fader")
+
+
+class WirePlumberRestart(Home):
+    """refresh_streams notices WirePlumber's pid change and schedules one re-apply."""
+
+    def setUp(self):
+        super().setUp()
+        self.pid = "1111"
+        self.master = []
+        self.props = {"object.id": "101", "_wp_key": "Audio/Sink:application.name:Firefox",
+                      "_volume": self.mod.FULL}
+        self.streams = []
+        self.mod.set_master_volume = lambda node, lvl: self.master.append((node, lvl)) or True
+        self.mod.set_channel_volume = lambda idx, raw: None
+
+        def snap(cfg, info=None):
+            if info is not None:
+                info["wp_pid"] = self.pid
+            return self.streams
+        self.mod.snapshot = snap
+        patcher = mock.patch.object(self.mod.threading, "Timer")
+        self.timer = patcher.start()
+        self.addCleanup(patcher.stop)
+        self.mixer = self.mod.Mixer(self.mod.load_config())
+        self.streams = [(41, "music", self.props)]
+        self.mixer.levels = {"music": 64}
+
+    def test_the_first_sight_of_wireplumber_and_an_unchanged_pid_schedule_nothing(self):
+        self.mixer.refresh_streams()
+        self.mixer.refresh_streams()
+        self.timer.assert_not_called()
+        self.assertEqual(self.mixer.wp_pid, "1111")
+
+    def test_a_new_pid_schedules_one_reapply_after_it_settles(self):
+        self.mixer.refresh_streams()
+        self.pid = "2222"
+        self.mixer.refresh_streams()
+        self.timer.assert_called_once_with(1.5, self.mixer._reapply_all)
+        self.timer.return_value.start.assert_called_once_with()
+        self.assertEqual(self.mixer.wp_pid, "2222")
+        self.mixer.refresh_streams()
+        self.timer.assert_called_once()
+
+    def test_a_scan_that_cannot_see_wireplumber_forgets_nothing_and_triggers_nothing(self):
+        self.mixer.refresh_streams()
+        self.pid = None
+        self.mixer.refresh_streams()
+        self.assertEqual(self.mixer.wp_pid, "1111")
+        self.pid = "1111"
+        self.mixer.refresh_streams()
+        self.timer.assert_not_called()
+
+    def test_reapplying_writes_the_level_again_even_though_it_was_already_applied(self):
+        self.mixer.refresh_streams()
+        self.assertEqual(self.master, [(101, 64)])
+        self.mixer.refresh_streams()
+        self.assertEqual(self.master, [(101, 64)], "unchanged level: one write")
+        self.mixer._reapply_all()
+        self.assertTrue(self.mixer.need_refresh.is_set())
+        self.mixer.refresh_streams()
+        self.assertEqual(self.master, [(101, 64), (101, 64)])
+
+
+class Ancestry(Home):
+    def spawn(self, name):
+        d = self.path("bin-" + name)
+        os.makedirs(d)
+        script = os.path.join(d, name)
+        pidfile = os.path.join(d, "pid")
+        with open(script, "w") as f:
+            f.write('#!/bin/sh\nsleep 60 &\necho $! > "$1"\nwait\n')
+        os.chmod(script, 0o755)
+        proc = subprocess.Popen([script, pidfile], start_new_session=True, env=app_env())
+        self.addCleanup(lambda: (os.killpg(proc.pid, signal.SIGKILL), proc.wait()))
+        end = time.time() + 10
+        while time.time() < end and not (os.path.exists(pidfile) and open(pidfile).read().strip()):
+            time.sleep(0.02)
+        return int(open(pidfile).read().strip())
+
+    def test_the_chain_lists_the_process_then_each_parent(self):
+        pid = self.spawn("my-launcher")
+        chain = self.mod.proc_facts(pid)["process.ancestry"].split()
+        self.assertEqual(chain[:2], ["sleep", "my-launcher"])
+        self.assertGreater(len(chain), 2, "keeps walking up past the launcher")
+
+    def test_a_vanished_process_has_no_facts(self):
+        self.assertEqual(self.mod.proc_facts(2 ** 22 + 12345), {})
+
+    def test_the_example_config_sends_a_game_launcher_s_children_to_games(self):
+        cfg = self.mod.load_config()
+        pid = self.spawn("lutris")
+        props = {"application.process.binary": "sleep", **self.mod.proc_facts(pid)}
+        self.assertEqual(self.mod.classify(props, cfg), "games")
+        other = self.spawn("not-a-launcher")
+        props = {"application.process.binary": "sleep", **self.mod.proc_facts(other)}
+        self.assertEqual(self.mod.classify(props, cfg), "else")
 
 
 # ------------------------------------------------------------------------- workflow
@@ -385,6 +491,236 @@ class Workflow(Home):
         self.assertEqual(out.returncode, 2)
         self.assertIn("no config at", out.stderr)
 
+    # ------------------------------------------------------------- a fake that does more
+    def fake_tool(self, name, body):
+        p = os.path.join(self.fake, "bin", name)
+        with open(p, "w") as f:
+            f.write("#!/bin/sh\n" + body)
+        os.chmod(p, 0o755)
+
+    def lines(self, name):
+        try:
+            with open(os.path.join(self.fake, name)) as f:
+                return f.read().splitlines()
+        except FileNotFoundError:
+            return []
+
+    def master(self, node, level):
+        return "pw-cli set-param %s Props { volume: %.6f }" % (node, (level / 127) ** 3)
+
+    # --- the board is unplugged and plugged back in
+    UNPLUGGABLE_ACONNECT = (
+        'echo "client 0: \'System\' [type=kernel]"\n'
+        'if [ -e "$FAKE/unplugged" ]; then echo x >> "$FAKE/missed.log"\n'
+        'else echo "client 24: \'LCXL3 1\' [type=kernel,card=2]"; fi\n')
+
+    def test_the_board_unplugged_mid_session_is_picked_up_again_when_it_returns(self):
+        self.fake_tool("aconnect", self.UNPLUGGABLE_ACONNECT)
+        # The first connection delivers one move and then the board vanishes (aseqdump
+        # exits, and the port is gone from `aconnect`); the second delivers another.
+        self.fake_tool("aseqdump",
+            'echo start >> "$FAKE/seq.log"\n'
+            'echo "Waiting for data."\n'
+            'if [ "$(wc -l < "$FAKE/seq.log")" -eq 1 ]; then\n'
+            '  echo "%s"; touch "$FAKE/unplugged"; exit 0\n'
+            'fi\n'
+            'echo "%s"; exec sleep 60\n' % (cc(7, 64), cc(7, 127)))
+        p = self.start()
+        self.wait_for(lambda: self.master(101, 64) in self.calls())
+        self.wait_for(lambda: self.lines("missed.log"))      # looked for it, found nothing
+        self.assertEqual(len(self.lines("seq.log")), 1, "no listener while the board is away")
+        self.assertIsNone(p.poll(), "the daemon survives the board going away")
+        os.remove(os.path.join(self.fake, "unplugged"))      # plugged back in
+        self.wait_for(lambda: self.master(101, 127) in self.calls())
+        out = self.stop(p)
+        self.assertEqual(len(self.lines("seq.log")), 2)
+        self.assertEqual(out.count("listening on MIDI port 24:0"), 2, out)
+        self.assertIn("MIDI port went away; waiting for device", out)
+
+    def test_a_board_that_is_not_there_at_start_is_waited_for(self):
+        self.fake_tool("aconnect", self.UNPLUGGABLE_ACONNECT)
+        self.write("unplugged", "")
+        self.write("midi.txt", cc(7, 64) + "\n")
+        p = self.start()
+        self.wait_for(lambda: self.lines("missed.log"))
+        self.assertEqual(self.calls(), [])
+        self.assertIsNone(p.poll())
+        os.remove(os.path.join(self.fake, "unplugged"))
+        self.wait_for(lambda: self.master(101, 64) in self.calls())
+        self.assertIn("listening on MIDI port 24:0", self.stop(p))
+
+    # --- WirePlumber restarts under the running daemon
+    POKEABLE_PACTL = r"""
+case "$*" in
+  "-f json list clients") cat "$FAKE/clients.json" ;;
+  "-f json list sink-inputs") echo scan >> "$FAKE/scans.log"; cat "$FAKE/sink-inputs.json" ;;
+  set-sink-input-volume*) echo "pactl $*" >> "$FAKE/calls.log" ;;
+  subscribe) while :; do
+               if [ -e "$FAKE/poke" ]; then rm -f "$FAKE/poke"; echo "Event 'change' on sink-input #41"; fi
+               sleep 0.05
+             done ;;
+  *) echo "fake pactl: $*" >&2; exit 1 ;;
+esac
+"""
+
+    def wireplumber_pid(self, pid):
+        self.write("clients.json", json.dumps([
+            {"index": 7, "properties": {}}, {"index": 8, "properties": {}},
+            {"index": 9, "properties": {"application.process.binary": "wireplumber",
+                                        "application.process.id": str(pid)}}]))
+
+    def test_levels_are_applied_again_after_wireplumber_restarts(self):
+        # WirePlumber re-runs its own restore on every running stream when it restarts,
+        # which can change master volumes behind the daemon's back; it is noticed by the
+        # wireplumber client getting a new pid.
+        self.fake_tool("pactl", self.POKEABLE_PACTL)
+        self.wireplumber_pid(1111)
+        self.write("midi.txt", cc(7, 64) + "\n")
+        want = self.master(101, 64)
+        p = self.start()
+        self.wait_for(lambda: self.calls().count(want) == 1)
+        # an ordinary change event, same WirePlumber: the level is NOT written again
+        scans = len(self.lines("scans.log"))
+        self.write("poke", "")
+        self.wait_for(lambda: len(self.lines("scans.log")) > scans)
+        # ...a new pid is a restart
+        self.wireplumber_pid(2222)
+        self.write("poke", "")
+        self.wait_for(lambda: self.calls().count(want) == 2, timeout=15)
+        out = self.stop(p)
+        self.assertIn("WirePlumber restarted; re-applying levels", out)
+        self.assertEqual(self.calls().count(want), 2, "once per restart, not once per scan")
+
+    # --- the 40 Hz limit
+    def test_a_flood_of_fader_events_is_applied_at_most_about_forty_times_a_second(self):
+        # 300 moves, 5 ms apart (200 per second), each a new value on the music fader.
+        self.fake_tool("aseqdump",
+            'echo "Waiting for data."\n'
+            'i=1\n'
+            'while [ $i -le 120 ]; do\n'
+            '  echo "24:0   Control change          0, controller 7, value $i"\n'
+            '  i=$((i + 1)); sleep 0.01\n'
+            'done\n'
+            'exec sleep 60\n')
+        self.fake_tool("pw-cli", 'echo "$(date +%s%N) $*" >> "$FAKE/pw.times"\n'
+                                 'echo "pw-cli $*" >> "$FAKE/calls.log"\n')
+        p = self.start()
+        last = self.master(101, 120)
+        self.wait_for(lambda: last in self.calls(), timeout=20)
+        self.stop(p)
+        stamps = [int(l.split()[0]) / 1e9 for l in self.lines("pw.times") if " 101 " in l]
+        self.assertGreaterEqual(len(stamps), 5, "it did apply the moves")
+        self.assertLess(len(stamps), 120, "moves were coalesced, not applied one by one")
+        gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+        self.assertGreaterEqual(min(gaps), 0.02, "two writes closer than the 25 ms spacing")
+        self.assertLessEqual((len(stamps) - 1) / (stamps[-1] - stamps[0]), 42,
+                             "faster than ~40 applies a second")
+
+    # --- --config and $MIDI_MIXER_CONFIG
+    def other_config(self, name="other.json", **changes):
+        with open(self.config) as f:
+            cfg = json.load(f)
+        cfg.update(changes)
+        path = self.path(name)
+        with open(path, "w") as f:
+            json.dump(cfg, f)
+        return path
+
+    def list_run(self, *args, env=None):
+        return subprocess.run([sys.executable, PROGRAM, *args], env=env or self.run_env,
+                              capture_output=True, text=True, timeout=20)
+
+    def test_config_flag_and_environment_variable_pick_the_config_file(self):
+        # the default file is gone, so a success can only have come from the named one
+        other = self.other_config()
+        os.remove(self.config)
+        for args, env in ((("--list", "--config", other), self.run_env),
+                          (("--list", "--config=" + other), self.run_env),
+                          (("--list",), dict(self.run_env, MIDI_MIXER_CONFIG=other))):
+            with self.subTest(args=args):
+                r = self.list_run(*args, env=env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertRegex(r.stdout, r"41\s+music")
+        r = self.list_run("--list")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no config at " + self.config, r.stderr)
+
+    def test_config_flag_beats_the_environment_variable(self):
+        good = self.other_config("good.json")
+        bad = self.path("bad.json")
+        with open(bad, "w") as f:
+            f.write("{not json")
+        r = self.list_run("--list", "--config", good, env=dict(self.run_env, MIDI_MIXER_CONFIG=bad))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.list_run("--list", env=dict(self.run_env, MIDI_MIXER_CONFIG=bad))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("not valid JSON", r.stderr)
+
+    def test_config_flag_errors_are_explained(self):
+        r = self.list_run("--config")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--config needs a file", r.stderr)
+        r = self.list_run("--config", self.path("missing.json"))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no config at " + self.path("missing.json"), r.stderr)
+
+    # --- process.ancestry
+    LAUNCHER = '#!/bin/sh\nsleep 60 &\necho $! > "$1"\nwait\n'
+
+    def start_launched_process(self):
+        """A `sleep` whose parent is a script named testlauncher: returns its pid."""
+        d = self.path("launcher")
+        os.makedirs(d, exist_ok=True)
+        script = os.path.join(d, "testlauncher")
+        with open(script, "w") as f:
+            f.write(self.LAUNCHER)
+        os.chmod(script, 0o755)
+        pidfile = os.path.join(d, "pid")
+        proc = subprocess.Popen([script, pidfile], start_new_session=True, env=app_env())
+        self.addCleanup(lambda: (os.killpg(proc.pid, signal.SIGKILL), proc.wait()))
+        return int(self.wait_for(lambda: open(pidfile).read().strip() if os.path.exists(pidfile) else None))
+
+    def ancestry_stream(self, index, pid, **props):
+        return {"index": index, "client": 7, "volume": {"front-left": {"value": 65536}},
+                "properties": dict({"object.id": str(100 + index), "media.class": "Stream/Output/Audio",
+                                    "application.name": "app%d" % index,
+                                    "application.process.binary": "sleep",
+                                    "application.process.id": str(pid)}, **props)}
+
+    def test_a_stream_is_sorted_by_the_names_of_its_parent_processes(self):
+        launched = self.start_launched_process()
+        plain = subprocess.Popen(["sleep", "60"], start_new_session=True, env=app_env())
+        self.addCleanup(lambda: (plain.kill(), plain.wait()))
+        cfg = self.other_config(categories=[
+            {"name": "launched", "cc": 5, "match": [{"process.ancestry": r"\btestlauncher\b"}]}],
+            default_fader={"cc": 10})
+        self.write("sink-inputs.json", json.dumps([
+            self.ancestry_stream(51, launched),
+            self.ancestry_stream(52, plain.pid),
+            # a sandboxed app's pid is not a host pid: its ancestry is never read
+            self.ancestry_stream(53, launched, **{"pipewire.client.access": "flatpak"}),
+        ]))
+        r = self.list_run("--list", "--config", cfg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = {int(l.split()[0]): l.split()[1] for l in r.stdout.splitlines()}
+        self.assertEqual(rows, {51: "launched", 52: "else", 53: "else"})
+
+    def test_a_game_started_by_a_launcher_lands_on_the_games_fader(self):
+        # the example config's own ancestry rule, with a launcher it names (lutris)
+        d = self.path("lutris-dir")
+        os.makedirs(d)
+        script = os.path.join(d, "lutris")
+        with open(script, "w") as f:
+            f.write(self.LAUNCHER)
+        os.chmod(script, 0o755)
+        pidfile = os.path.join(d, "pid")
+        proc = subprocess.Popen([script, pidfile], start_new_session=True, env=app_env())
+        self.addCleanup(lambda: (os.killpg(proc.pid, signal.SIGKILL), proc.wait()))
+        pid = int(self.wait_for(lambda: open(pidfile).read().strip() if os.path.exists(pidfile) else None))
+        self.write("sink-inputs.json", json.dumps([self.ancestry_stream(54, pid)]))
+        r = self.list_run("--list")
+        self.assertRegex(r.stdout, r"^\s+54\s+games\s+sleep", r.stdout + r.stderr)
+
 
 class Install(Home):
     def install(self, *args):
@@ -419,6 +755,44 @@ class Install(Home):
         for p in placed:
             self.assertFalse(os.path.exists(p), p)
         self.assertTrue(os.path.exists(self.config), "uninstall keeps the config")
+
+    def fake_systemctl(self, ok=True):
+        d = self.path("fakebin")
+        os.makedirs(d, exist_ok=True)
+        log = self.path("systemctl.log")
+        with open(os.path.join(d, "systemctl"), "w") as f:
+            f.write('#!/bin/sh\necho "$*" >> "%s"\n[ "$2" = show-environment ] && exit %d\nexit 0\n'
+                    % (log, 0 if ok else 1))
+        os.chmod(os.path.join(d, "systemctl"), 0o755)
+        return d, log
+
+    def install_with_systemd(self, *args):
+        d, log = self.fake_systemctl()
+        env = dict(os.environ, **self.env, PATH=d + os.pathsep + os.environ["PATH"])
+        env.pop("MIDI_MIXER_NO_SYSTEMD", None)
+        r = subprocess.run(["bash", os.path.join(ROOT, "install.sh"), *args], env=env,
+                           capture_output=True, text=True, timeout=60)
+        return r, (open(log).read().splitlines() if os.path.exists(log) else [])
+
+    def test_install_says_it_restarts_wireplumber_and_does_so(self):
+        r, calls = self.install_with_systemd()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--user try-restart wireplumber.service", calls)
+        self.assertIn("--user restart midi-mixer.service", calls)
+        self.assertRegex(r.stdout, r"restarting WirePlumber.*audio drops out")
+        # told BEFORE it happens, not after
+        self.assertLess(r.stdout.index("restarting WirePlumber"), r.stdout.index("running:"))
+
+    def test_install_without_start_leaves_wireplumber_alone_and_says_nothing_of_it(self):
+        r, calls = self.install_with_systemd("--no-start")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse([c for c in calls if "wireplumber" in c], calls)
+        self.assertNotIn("WirePlumber", r.stdout)
+
+    def test_install_without_a_systemd_session_does_not_claim_to_restart_anything(self):
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("restarting WirePlumber", r.stdout)
 
     def test_unknown_option(self):
         self.assertEqual(self.install("--bogus").returncode, 2)

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # install.sh: put midi-mixer in your home and start it (a systemd user service).
-#   ./install.sh               install or update, then (re)start
+#   ./install.sh               install or update, then (re)start; also restarts WirePlumber,
+#                              which briefly interrupts audio
 #   ./install.sh --no-start    install only
 #   ./install.sh --uninstall   stop it and remove what install put in (keeps your config)
 # Nothing here needs root. MIDI_MIXER_NO_SYSTEMD=1 leaves systemd alone (the tests use it).
@@ -54,6 +55,9 @@ if have_systemd; then
   systemctl --user daemon-reload
   systemctl --user enable midi-mixer.service >/dev/null 2>&1
   systemctl --user restart midi-mixer.service
+  # WirePlumber has to reload to pick up the start-level hook. Restarting it briefly
+  # interrupts all audio, so say so rather than doing it quietly.
+  echo "restarting WirePlumber to load the start-level hook: audio drops out for a moment"
   systemctl --user try-restart wireplumber.service || true
   echo "running: systemctl --user status midi-mixer (logs: journalctl --user -u midi-mixer -f)"
 else

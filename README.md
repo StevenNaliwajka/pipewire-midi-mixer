@@ -27,7 +27,7 @@ cd pipewire-midi-mixer
 ./install.sh
 ```
 
-This copies `midi-mixer` to `~/.local/bin`, the WirePlumber hook to `~/.local/share/wireplumber/scripts`, its loader to `~/.config/wireplumber/wireplumber.conf.d`, and a systemd user service, then starts it. Your config goes to `~/.config/midi-mixer/config.json` (only if you don't have one yet). Run `./install.sh` again to update. `./install.sh --uninstall` removes it all except your config.
+This copies `midi-mixer` to `~/.local/bin`, the WirePlumber hook to `~/.local/share/wireplumber/scripts`, its loader to `~/.config/wireplumber/wireplumber.conf.d`, and a systemd user service, then starts it. **It also restarts WirePlumber** (to load the hook), which briefly interrupts all audio; use `./install.sh --no-start` to skip the restart and the service start, and restart WirePlumber yourself when it suits you. Your config goes to `~/.config/midi-mixer/config.json` (only if you don't have one yet). Run `./install.sh` again to update. `./install.sh --uninstall` removes it all except your config.
 
 ## Set up your board
 
@@ -41,6 +41,8 @@ This copies `midi-mixer` to `~/.local/bin`, the WirePlumber hook to `~/.local/sh
 The example config is laid out for a Novation Launch Control XL 3 (CC 5 to 10). Other boards just need their numbers.
 
 ## The config
+
+midi-mixer reads `~/.config/midi-mixer/config.json` (or `$XDG_CONFIG_HOME/midi-mixer/config.json`). To use a different file, pass `--config FILE` (also `--config=FILE`) to any mode, or set `MIDI_MIXER_CONFIG=FILE`; `--config` wins when both are given.
 
 ```json
 {
