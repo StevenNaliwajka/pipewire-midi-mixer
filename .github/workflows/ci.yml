@@ -8,7 +8,7 @@ jobs:
   test:
     # The official Python images, not setup-python: the oldest supported version keeps
     # being tested whatever the runner's Ubuntu ships builds for.
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux]
     container: python:${{ matrix.python }}-slim
     strategy:
       fail-fast: false
@@ -19,7 +19,7 @@ jobs:
       - name: unit and workflow tests
         run: python -m unittest discover -s tests -v
   lint:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux]
     steps:
       - uses: actions/checkout@v4
       - name: tools
