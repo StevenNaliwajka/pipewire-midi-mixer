@@ -46,7 +46,7 @@ midi-mixer reads `~/.config/midi-mixer/config.json` (or `$XDG_CONFIG_HOME/midi-m
 
 ```json
 {
-  "midi_device": "LCXL3|Launch Control|nanoKONTROL",
+  "midi_device": "LCXL3|Launch Control|nanoKONTROL|X-TOUCH|MIDI Mix",
   "default_category": "else",
   "default_fader": {"cc": 10},
   "categories": [

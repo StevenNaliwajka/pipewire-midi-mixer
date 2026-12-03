@@ -1,6 +1,7 @@
 name: ci
 on:
   push:
+    branches: [main]
   pull_request:
 permissions:
   contents: read
@@ -23,7 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck lua5.4 >/dev/null
+        run: sudo apt-get update && sudo apt-get install -y shellcheck lua5.4
       - name: shellcheck
         run: shellcheck install.sh
       - name: lua syntax

@@ -45,6 +45,11 @@ def load_module(env):
 APP_MARKERS = ("container", "SteamAppId", "STEAM_COMPAT_APP_ID", "SteamGameId", "WINEPREFIX")
 
 
+def read_text(path):
+    with open(path) as f:
+        return f.read()
+
+
 def app_env():
     return {k: v for k, v in os.environ.items() if k not in APP_MARKERS}
 
@@ -284,9 +289,9 @@ class Ancestry(Home):
         proc = subprocess.Popen([script, pidfile], start_new_session=True, env=app_env())
         self.addCleanup(lambda: (os.killpg(proc.pid, signal.SIGKILL), proc.wait()))
         end = time.time() + 10
-        while time.time() < end and not (os.path.exists(pidfile) and open(pidfile).read().strip()):
+        while time.time() < end and not (os.path.exists(pidfile) and read_text(pidfile).strip()):
             time.sleep(0.02)
-        return int(open(pidfile).read().strip())
+        return int(read_text(pidfile).strip())
 
     def test_the_chain_lists_the_process_then_each_parent(self):
         pid = self.spawn("my-launcher")
@@ -678,7 +683,7 @@ esac
         pidfile = os.path.join(d, "pid")
         proc = subprocess.Popen([script, pidfile], start_new_session=True, env=app_env())
         self.addCleanup(lambda: (os.killpg(proc.pid, signal.SIGKILL), proc.wait()))
-        return int(self.wait_for(lambda: open(pidfile).read().strip() if os.path.exists(pidfile) else None))
+        return int(self.wait_for(lambda: read_text(pidfile).strip() if os.path.exists(pidfile) else None))
 
     def ancestry_stream(self, index, pid, **props):
         return {"index": index, "client": 7, "volume": {"front-left": {"value": 65536}},
@@ -716,7 +721,7 @@ esac
         pidfile = os.path.join(d, "pid")
         proc = subprocess.Popen([script, pidfile], start_new_session=True, env=app_env())
         self.addCleanup(lambda: (os.killpg(proc.pid, signal.SIGKILL), proc.wait()))
-        pid = int(self.wait_for(lambda: open(pidfile).read().strip() if os.path.exists(pidfile) else None))
+        pid = int(self.wait_for(lambda: read_text(pidfile).strip() if os.path.exists(pidfile) else None))
         self.write("sink-inputs.json", json.dumps([self.ancestry_stream(54, pid)]))
         r = self.list_run("--list")
         self.assertRegex(r.stdout, r"^\s+54\s+games\s+sleep", r.stdout + r.stderr)
@@ -772,7 +777,7 @@ class Install(Home):
         env.pop("MIDI_MIXER_NO_SYSTEMD", None)
         r = subprocess.run(["bash", os.path.join(ROOT, "install.sh"), *args], env=env,
                            capture_output=True, text=True, timeout=60)
-        return r, (open(log).read().splitlines() if os.path.exists(log) else [])
+        return r, (read_text(log).splitlines() if os.path.exists(log) else [])
 
     def test_install_says_it_restarts_wireplumber_and_does_so(self):
         r, calls = self.install_with_systemd()
